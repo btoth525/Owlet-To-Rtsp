@@ -177,8 +177,10 @@ never looks alive.
 
 **The resampler no longer chops late frames.** `aresample`'s hard correction
 fired at 0.1 s; frames are 128 ms, so one late frame meant a hole and then a
-trimmed frame. Measured on the live camera: 108 holes (9.8 s) in five minutes.
-Now `async=40:min_hard_comp=0.5`.
+trimmed frame. Measured with the simulated camera: 13 holes in 38 s when the link
+stalls 150-320 ms and then delivers the backlog, none with
+`async=40:min_hard_comp=0.5`. (Counting silences on the live camera at night does
+not measure this: a quiet room decodes to near-zero levels on its own.)
 
 **Health report.** `GET /api/health` (`?strict=1` answers 503 when not ok):
 per camera, is the picture flowing, is the camera's own sound arriving or being
