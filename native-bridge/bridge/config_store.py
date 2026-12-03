@@ -365,21 +365,46 @@ def _exec_source(name: str) -> str:
         '-use_wallclock_as_timestamps 1 -analyzeduration 5000000 -probesize 5000000 -f h264 -i - '
         '-c:v copy -f rtsp -rtsp_transport tcp {output}'
     ) % {"e": envf, "l": logf, "n": slugify(name)}
-    return "exec:bash -c '" + cmd + "'"
+    return "exec:bash -c '" + cmd + "'" + EXEC_OPTIONS
+
+
+# go2rtc options for the two camera sources, appended after the command as
+# `#key=value` (go2rtc cuts the source at its first `#`, so the commands
+# themselves must never contain one; the tests check that).
+#   starttimeout  how long go2rtc waits for the source's first RTSP publish before
+#                 it gives up and kills the wrapper. A camera whose single session
+#                 is still held needs tutk_client's whole in-process recovery
+#                 (15 s to see there is no video + 25 s for the camera to let go +
+#                 the reconnect), which does not fit in go2rtc's default (30 s
+#                 since 1.9.14; it was 60 s in 1.9.4). The audio source gets the
+#                 same budget because it publishes only once the picture is live.
+EXEC_START_TIMEOUT = int(os.environ.get("OWLET_EXEC_START_TIMEOUT") or "90")
+EXEC_OPTIONS = "#starttimeout=%d" % EXEC_START_TIMEOUT
 
 
 def audio_filter() -> str:
     """The ffmpeg `-af` chain for the camera audio (always non-empty).
 
-    1. `aresample=async=1:first_pts=0` -- the audio input is stamped with the
-       WALL-CLOCK arrival time of each 128 ms AAC frame, and the camera's P2P
-       delivery is bursty, so raw timestamps come out jittery; encoded to Opus
-       as-is that reaches the phone as irregular RTP timing and the jitter
-       buffer stretches/drops constantly ("choppy", reported 2026-09-23 the
-       moment audio first became audible). The async resampler turns the
-       bursts into one continuous, regularly-timestamped sample stream, and
-       fills a real gap (talk-back pauses the mic, half-duplex) with silence
-       instead of letting the timeline skew.
+    1. `aresample=async=40:min_hard_comp=0.5:first_pts=0` -- the audio input is
+       stamped with the WALL-CLOCK arrival time of each 128 ms AAC frame, and the
+       camera's P2P delivery is bursty, so raw timestamps are jittery. The async
+       resampler turns that into one continuous, regularly-timestamped sample
+       stream. Two numbers matter:
+
+       * `min_hard_comp=0.5`. A "hard" correction inserts silence or throws
+         samples away, and by default it fires when a frame's stamp is only
+         0.1 s off. Frames are 128 ms long, so ONE frame arriving a little late
+         (a Wi-Fi hiccup, then the backlog at once) already tripped it: a hole
+         for the late frame, then the next frame trimmed as "early". Measured on
+         the live nursery camera 2026-12-02: 108 holes (9.8 s of silence) in five
+         minutes, in clusters -- the "choppy" sound that survived the one-reader
+         fix. With 0.5 s the same arrival patterns give no holes; real gaps are
+         still filled, because the audio pump writes silent frames into them.
+       * `async=40`. Up to 0.5 % of gentle stretch/squeeze, so the slow drift
+         between the camera's sample clock and ours is absorbed continuously
+         instead of building up to a jump. (`async=1`, the old value, means
+         almost none.)
+
     2. gain: the cam's mic is honest but quiet -- measured with someone
        talking in the room, speech peaked at only -16..-22 dBFS over a
        -45..-55 dBFS floor, far below a comfortable phone level. Default
@@ -391,7 +416,7 @@ def audio_filter() -> str:
         gain = float(raw)
     except ValueError:
         gain = 10.0
-    chain = ["aresample=async=1:first_pts=0"]
+    chain = ["aresample=async=40:min_hard_comp=0.5:first_pts=0"]
     if gain != 0:
         chain.append("volume=%gdB" % gain)
         chain.append("alimiter=limit=0.95")
@@ -433,18 +458,19 @@ def _audio_source(name: str, stream: str | None = None) -> str:
     `-c:a aac`, so mp4 recordings still get AAC.
 
     Lifecycle notes:
-      * The FIFO is created by the video exec. We wait for it to appear rather
-        than creating it, so there is exactly one owner and no rm/mkfifo race
-        that could leave this reader holding a stale inode. The wait is capped
-        well inside go2rtc's launch window; the gap is normally milliseconds,
-        since mkfifo runs before tutk_client starts.
-      * `-i "$A"` blocks in open() until tutk_client writes its first frame,
-        which happens moments after the video's first frame (AUDIOSTART is sent
-        right after IOTYPE_START), so both producers publish at about the same
-        time. A blocked reader still counts as a reader, so tutk_client's
-        non-blocking O_WRONLY open succeeds and neither side deadlocks.
-      * When the video exec is relaunched it rm's the FIFO, this ffmpeg sees
-        EOF and exits, and go2rtc restarts it against the fresh pipe.
+      * The FIFO is read by audio_pump.py, not by ffmpeg. The pump opens it
+        non-blocking, passes real frames through, and writes silent AAC frames
+        whenever the camera's audio isn't arriving, so this producer's track
+        carries packets from the moment go2rtc launches it — before the session
+        is up, during talk-back (the probe stops writing: half-duplex), through a
+        reconnect. An advertised-but-silent track is what made Frigate's
+        recorder save nothing for 26 minutes on 2026-12-02 (see audio_pump.py).
+      * The pump's non-blocking read end still counts as a reader, so
+        tutk_client's non-blocking O_WRONLY open succeeds and neither side
+        deadlocks.
+      * If ffmpeg goes away the pump dies on its next write (it writes at least
+        every 128 ms), and if the pump goes away ffmpeg sees EOF: no half of the
+        pair can linger as a second reader.
       * Wallclock timestamps, same as the video input, so the two producers
         share one arrival-stamped clock and stay in sync.
       * ONE reader, ever. Every stream object of a camera (the camera's own and
@@ -461,35 +487,31 @@ def _audio_source(name: str, stream: str | None = None) -> str:
     name = slugify(name)   # defense in depth: never interpolate a raw name into bash
     stream = slugify(stream) if stream else name
     cmd = (
-        'D="${TMPDIR:-/tmp}"; A="$D/owlet-audio-%(n)s"; '
+        'D="${TMPDIR:-/tmp}"; '
         # Not the current object: wait here, re-checking, and never open the FIFO.
         'M="$D/owlet-audiocur-%(n)s"; S="%(s)s"; '
         'while true; do CUR="%(n)s"; [ -s "$M" ] && read -r CUR < "$M"; '
         '[ "$CUR" = "$S" ] && break; sleep 15; done; '
-        # Wait (up to ~10s) for the video exec's mkfifo. Deliberately no counter
-        # variable and no arithmetic: go2rtc expands ${...} when it loads the
-        # config (that is how D= resolves to the Termux tmpdir) while leaving bare
-        # $VAR alone, so a $i / $((i+1)) here would be substituted away and break
-        # the loop. A literal word list is substitution-proof.
-        'for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; '
-        'do [ -p "$A" ] && break; sleep 0.5; done; '
-        # Still no FIFO means the video exec isn't up. Exit non-zero and let
-        # go2rtc retry rather than sitting here holding a producer slot open.
+        # The pump (audio_pump.py) reads the FIFO and never stops: real frames as
+        # they come, a silent AAC frame every 128 ms when they don't (session not
+        # up yet, talk-back holding the mic, a stalled audio thread). So this
+        # producer publishes at once and its track always carries packets — a
+        # track that is advertised but silent makes a recorder wait forever.
+        # The pump never blocks on the FIFO and doesn't need it to exist yet.
         #
         # NB: no ": " (colon-space) anywhere in this command. These sources are
         # emitted as UNQUOTED YAML scalars, so a colon-space makes the YAML
         # parser read the line as a MAPPING instead of a string -- which breaks
-        # the stream, and can take neighbouring config with it. Caught in review
-        # when the round-trip assertion below started parsing this as a dict.
-        '[ -p "$A" ] || { echo "audio %(n)s - FIFO never appeared" >&2; exit 1; }; '
-        'exec ffmpeg -hide_banner -loglevel warning -fflags +genpts '
-        '-use_wallclock_as_timestamps 1 -f aac -i "$A" '
+        # the stream, and can take neighbouring config with it.
+        'python3 /app/audio_pump.py %(n)s | '
+        'ffmpeg -hide_banner -loglevel warning -fflags +genpts '
+        '-use_wallclock_as_timestamps 1 -f aac -i - '
         + audio_filter() +
         # lowdelay + 48k mono: Opus' RTP clock rate is always 48 kHz.
         '-c:a libopus -b:a 24k -ar 48000 -ac 1 -application lowdelay '
         '-f rtsp -rtsp_transport tcp {output}'
     ) % {"n": name, "s": stream}
-    return "exec:bash -c '" + cmd + "'"
+    return "exec:bash -c '" + cmd + "'" + EXEC_OPTIONS
 
 
 def _overlay_source(name: str) -> str:
@@ -589,16 +611,24 @@ def generate(account: dict, cameras: list[dict]) -> str:
 # --------------------------------------------------------------------------- #
 # go2rtc self-heal: spare streams + alias swap
 # --------------------------------------------------------------------------- #
-# go2rtc 1.9 can wedge a stream's fan-out (2026-09-12: after a Frigate restart it
-# stopped reading the exec producer — 2.6 MB unsent on ffmpeg's socket — kept the
-# dead producer listed and never relaunched the exec; only a container restart
-# helped). Its API refuses to create exec sources dynamically (PUT -> New() ->
-# Validate() rejects "dynamic sources"), but PATCH ?name=X&src=<existing stream>
-# simply aliases X to that stream's object. So every camera gets SPARE_STREAMS
-# identical, never-started spares in the generated config, and on a wedge we point
-# the camera's name at the first unused spare: consumers land on a fresh object
-# whose exec launches on demand. The wedged object leaks until the next restart.
-SPARE_STREAMS = int(os.environ.get("OWLET_SPARE_STREAMS") or "8")
+# go2rtc 1.9.4 could wedge a stream's fan-out (2026-09-12: after a Frigate restart
+# it stopped reading the exec producer — 2.6 MB unsent on ffmpeg's socket — kept
+# the dead producer listed and never relaunched the exec; only a container restart
+# helped). Its API refuses to create exec sources dynamically, but
+# PATCH ?name=X&src=<existing stream> aliases X to that stream's object. So every
+# camera could get identical, never-started SPARE streams in the generated config,
+# and on a wedge the camera's name was pointed at the next unused spare.
+#
+# OFF by default since 2026-12-02 (OWLET_SPARE_STREAMS=0). The wedge was
+# reproduced with the simulated camera in five seconds — in 1.9.4, when a stream's
+# last viewer leaves, a ghost viewer stays and the producer is never read again —
+# and it does not happen in go2rtc 1.9.15, which this image now ships. Meanwhile
+# the spares had a cost of their own: every swap left an abandoned stream object
+# behind whose producers go2rtc kept relaunching (four readers on one audio FIFO
+# = 22 s of silence in every 30). With no spares a stalled camera is recovered by
+# restarting its stream process (watchdog stage 1), then the container (stage 2).
+# Set OWLET_SPARE_STREAMS=8 to get the old behaviour back.
+SPARE_STREAMS = int(os.environ.get("OWLET_SPARE_STREAMS") or "0")
 
 
 def spare_names(name: str) -> list[str]:
@@ -621,6 +651,8 @@ def go2rtc_swap_to_spare(name: str, log=None) -> str | None:
     import json as _json
     import urllib.request
     say = log or (lambda m: None)
+    if SPARE_STREAMS <= 0:
+        return None     # spares are off: the caller restarts the stream process instead
     api = f"http://127.0.0.1:{G_HTTP}/api/streams"
     try:
         streams = _json.load(urllib.request.urlopen(api, timeout=5))
@@ -690,28 +722,54 @@ def reset_audio_markers() -> None:
         pass
 
 
-def stop_audio_readers(name: str) -> int:
-    """SIGTERM every ffmpeg reading this camera's audio FIFO. go2rtc relaunches
-    the producers; only the current object's gets past the marker."""
-    import signal
-    needle = f"owlet-audio-{slugify(name)}".encode()
-    count = 0
+def _is_audio_reader(argv: list[bytes], name: str) -> bool:
+    """Is this process reading camera `name`'s audio FIFO? The pump
+    (`python3 /app/audio_pump.py <name>`), or — images before the pump — an
+    ffmpeg with the FIFO as its input."""
+    if not argv or not argv[0]:
+        return False
+    exe = os.path.basename(argv[0])
+    slug = slugify(name).encode()
+    if exe.startswith(b"python"):
+        for i, a in enumerate(argv[1:-1], start=1):
+            if os.path.basename(a) == b"audio_pump.py":
+                return argv[i + 1] == slug
+        return False
+    if exe == b"ffmpeg":
+        needle = b"owlet-audio-" + slug
+        return any(a.endswith(needle) for a in argv)
+    return False
+
+
+def audio_reader_pids(name: str) -> list[int]:
+    """PIDs of every process reading this camera's audio FIFO (should be ONE)."""
+    found = []
     try:
         pids = [p for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
-        return 0
+        return found
     for pid in pids:
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 argv = f.read().split(b"\0")
         except OSError:
             continue
-        if argv and os.path.basename(argv[0]) == b"ffmpeg" and any(needle in a for a in argv):
-            try:
-                os.kill(int(pid), signal.SIGTERM)
-                count += 1
-            except OSError:
-                pass
+        if _is_audio_reader(argv, name):
+            found.append(int(pid))
+    return found
+
+
+def stop_audio_readers(name: str) -> int:
+    """SIGTERM every reader of this camera's audio FIFO. go2rtc relaunches the
+    producers; only the current object's gets past the marker."""
+    import signal
+    count = 0
+    for pid in audio_reader_pids(name):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            count += 1
+        except OSError:
+            pass
     return count
 
 
@@ -763,6 +821,22 @@ def audio_fifo_path(name: str) -> str:
     (${TMPDIR:-/tmp}/owlet-audio-<name>)."""
     tmp = os.environ.get("TMPDIR") or "/tmp"
     return os.path.join(tmp, "owlet-audio-" + name)
+
+
+def video_beat_path(name: str) -> str:
+    """Heartbeat file tutk_client touches about once a second while it forwards
+    video frames (${TMPDIR:-/tmp}/owlet-video-<name>)."""
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(tmp, "owlet-video-" + name)
+
+
+def video_beat_age(name: str, now: float | None = None) -> float | None:
+    """Seconds since the last forwarded video frame, or None if there never was one."""
+    import time as _time
+    try:
+        return max(0.0, (now if now is not None else _time.time()) - os.stat(video_beat_path(name)).st_mtime)
+    except OSError:
+        return None
 
 
 def vol_file_path(name: str) -> str:

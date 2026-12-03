@@ -274,9 +274,9 @@ def restart_producer(name: str) -> bool:
             _kill(rest, signal.SIGKILL)
     # Even with the processes gone, a wedged go2rtc stream object would never
     # relaunch the exec; replace it so the next consumer connect starts fresh.
-    reset_go2rtc_stream(name)
-    log(f"{name}: stream process stopped and go2rtc stream replaced — relaunches on "
-        "the next consumer connect (keepalive/probe, a few seconds)")
+    swapped = reset_go2rtc_stream(name)
+    log(f"{name}: stream process stopped{' and go2rtc stream replaced' if swapped else ''} — "
+        "go2rtc relaunches it (at once for attached viewers, else on the next connect)")
     return True
 
 
@@ -326,6 +326,7 @@ class Watchdog:
         self.bad_since: dict[str, float] = {}      # name -> monotonic first-dead
         self.last_action: dict[str, float] = {}    # name -> monotonic last restart
         self.producer_count: dict[str, int] = {}   # name -> stage-1 restarts this outage
+        self.held_off: dict[str, bool] = {}        # name -> used its one recovery hold-off
         self.cams: dict[str, dict] = {}            # name -> status for the state file
         self.all_healthy_since: float | None = None
         self.container_restarted = False
@@ -386,6 +387,7 @@ class Watchdog:
                 self.bad_since.pop(name, None)
                 self.last_action.pop(name, None)
                 self.producer_count.pop(name, None)
+                self.held_off.pop(name, None)
                 self.cams[name] = {"alive": True, "last_alive": self.wall(),
                                    "stalled_since": None, "producer_restarts": 0}
                 continue
@@ -393,7 +395,7 @@ class Watchdog:
             self._handle_dead(name, now)
         for gone in [n for n in list(self.bad_since) if n not in names]:
             self.bad_since.pop(gone, None); self.last_action.pop(gone, None)
-            self.producer_count.pop(gone, None)
+            self.producer_count.pop(gone, None); self.held_off.pop(gone, None)
         for gone in [n for n in list(self.cams) if n not in names]:
             self.cams.pop(gone, None)
         # A long all-healthy stretch forgives past container restarts, so the
@@ -426,11 +428,16 @@ class Watchdog:
             age = self.producer_age(name)
         except Exception:  # noqa: BLE001
             age = None
-        if age is not None and age < self.recovery_grace:
-            # The in-process supervisor (or a previous stage 1) just relaunched
-            # this stream; give it time instead of killing the fresh process.
+        if age is not None and age < self.recovery_grace and not self.held_off.get(name):
+            # The in-process supervisor (or go2rtc) just relaunched this stream;
+            # give it time instead of killing the fresh process. ONCE per outage:
+            # go2rtc relaunches a source that never publishes every
+            # EXEC_START_TIMEOUT (90 s), so the process of a camera that stays
+            # dead is always "young" — holding off every time would mean the
+            # ladder never climbs and the container is never restarted.
+            self.held_off[name] = True
             self.log(f"{name}: stream process is only {int(age)}s old — recovery in "
-                     f"flight, holding off ({self.recovery_grace}s grace)")
+                     f"flight, holding off once ({self.recovery_grace}s grace)")
             self.last_action[name] = now - self.stall + self.recovery_grace
             return
         if n < self.max_producer:

@@ -742,6 +742,22 @@ def status():
     })
 
 
+@app.get("/api/health")
+def health():
+    """Is every camera's picture AND sound really flowing? See health.py.
+    Always 200 with {"ok": bool, "problems": [...]}; `?strict=1` answers 503 when
+    not ok, for monitors that only look at the status code."""
+    import health as _health
+    try:
+        r = requests.get(f"{GO2RTC_API}/api/streams", timeout=3)
+        streams = r.json() if r.ok else None
+    except Exception:  # noqa: BLE001
+        streams = None
+    rep = _health.report(streams)
+    code = 503 if (request.args.get("strict") and not rep["ok"]) else 200
+    return jsonify(rep), code
+
+
 def _snapshot(name: str) -> Response:
     if name.endswith("_overlay"):
         base = name[:-len("_overlay")]

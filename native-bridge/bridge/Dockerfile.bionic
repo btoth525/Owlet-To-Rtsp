@@ -5,7 +5,15 @@
 
 # go2rtc is a static Go binary (no libc dependency) — grab it in a tiny stage.
 FROM debian:stable-slim AS dl
-ARG GO2RTC_VERSION=1.9.4
+# 1.9.15, not 1.9.4: in 1.9.4, when a stream's last viewer leaves, go2rtc kills the
+# exec's bash but keeps a ghost viewer and stops reading the (orphaned) producer,
+# so every later viewer gets sound and no picture until the container restarts.
+# That is the "fan-out wedge" the spare streams were invented for; reproduced on
+# 2026-12-02 in five seconds with the simulated camera, gone in 1.9.15.
+# Not 1.10.0 (yet): it SIGKILLs the exec's whole process group, so tutk_client
+# never gets to release the camera's single P2P session; 1.9.15 lets it end on
+# the closed pipe, which runs its clean teardown.
+ARG GO2RTC_VERSION=1.9.15
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates fonts-dejavu-core \
  && curl -fsSL -o /go2rtc \
       "https://github.com/AlexxIT/go2rtc/releases/download/v${GO2RTC_VERSION}/go2rtc_linux_amd64" \
@@ -35,7 +43,7 @@ USER 0
 
 COPY --from=dl /go2rtc /usr/local/bin/go2rtc
 COPY --from=dl /DejaVuSans.ttf /app/fonts/DejaVuSans.ttf
-COPY owlet_api.py owlet_vitals.py vitals_poller.py tutk_client.py webapp.py lib_extract.py config_store.py render_streams.py keepalive.py watchdog.py go2rtc.yaml start-bionic.sh /app/
+COPY owlet_api.py owlet_vitals.py vitals_poller.py tutk_client.py webapp.py lib_extract.py config_store.py render_streams.py keepalive.py watchdog.py audio_pump.py health.py procguard.py sim_camera.py smoke_test.py go2rtc.yaml start-bionic.sh /app/
 COPY templates /app/templates
 COPY static /app/static
 RUN chmod +x /app/start-bionic.sh
@@ -60,6 +68,17 @@ ENV TUTK_LIB_DIR=/app/libs/x86_64 \
     PATH=/data/data/com.termux/files/usr/bin:/usr/local/bin:/usr/bin:/bin \
     CONFIG_PATH=/config/owlet.yaml \
     ENV_PATH=/config/owlet.env
+
+# Smoke test, at BUILD time: boot the whole bridge with a simulated camera and
+# require a stream with picture + sound, sound that keeps flowing while the camera
+# is silent, one audio reader and a healthy /api/health (see smoke_test.py). An
+# image that cannot start is never published. Runs as the Termux user, like the
+# app does. SKIP_SMOKE=1 skips it (only for debugging the build itself).
+ARG SKIP_SMOKE=0
+RUN mkdir -p /config && chown 1000:1000 /config
+USER 1000
+RUN [ "$SKIP_SMOKE" = "1" ] || python3 /app/smoke_test.py
+USER 0
 
 VOLUME ["/config"]
 EXPOSE 8088 1984 8554 8555/tcp 8555/udp

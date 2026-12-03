@@ -97,7 +97,7 @@ All env vars are optional; defaults are what the field data suggested.
 
 | Var | Default | Meaning |
 |---|---|---|
-| `OWLET_SPARE_STREAMS` | `8` | identical never-started go2rtc spare streams per camera, one consumed per wedge recovery between container restarts |
+| `OWLET_SPARE_STREAMS` | `0` | identical never-started go2rtc spare streams per camera for the alias swap. **Off since 2026-12-02** (see the update at the end); `8` restores the old behaviour |
 | `OWLET_STALL_TIMEOUT` | `30` | seconds without a forwarded video frame before layer 1 acts (kept ≥ `OWLET_NO_VIDEO_TIMEOUT` + 10) |
 | `OWLET_STALL_UNBLOCK_WAIT` | `8` | seconds to give `avClientStop()` before the hard exit |
 | `OWLET_WATCHDOG` | `1` | `0` disables the container watchdog entirely |
@@ -126,3 +126,70 @@ account. When enabled it now uses an oversized buffer and logs the raw bytes. Th
 `wchan` + stack dumps add the other half: *where* the thread is stuck. Once a
 dozen real stalls have been logged with both, correlate them; if relay mode is
 the culprit, `OWLET_REQUIRE_P2P=1` becomes the fix rather than the recovery.
+
+## Update 2026-12-02: the wedge found, and what replaced the spares
+
+**The wedge is a go2rtc 1.9.4 bug, and it is reproducible.** With the simulated
+camera (below) it takes five seconds: let a stream's *last* viewer leave. go2rtc
+1.9.4 kills the source's `bash`, keeps a ghost viewer on the stream, and never
+reads the producer again; every later viewer gets sound and no picture until the
+container restarts. That is the "zero consumers" state described above. The
+keepalive viewer normally prevents it, which is why it only showed up when a
+stall made every viewer (keepalive included) time out together. **go2rtc 1.9.15
+does not do this** (same test: producers stop, the next viewer starts them
+again), so the image now ships 1.9.15. 1.10.0 was not taken: it SIGKILLs the
+source's whole process group, which would stop `tutk_client` without its clean
+session release.
+
+**Spare streams are off by default** (`OWLET_SPARE_STREAMS=0`). They worked
+around the wedge but had a cost: every swap left an abandoned stream object
+whose producers go2rtc kept relaunching. Four of them reading one audio FIFO is
+what made the nursery camera's sound choppy on 2026-12-02 (22 s of silence in
+every 30). Stage 1 now restarts the camera's stream process and go2rtc relaunches
+it in place.
+
+**One pipeline per camera** (`procguard.py`). Two more things go2rtc does had to
+be covered, both seen on 1.9.15 with the simulated camera:
+
+* When it stops or times out a source it kills only the `bash`. The python and
+  ffmpeg lived on as orphans; an orphaned `tutk_client` with no video never
+  writes, so it never noticed and kept the camera's single session. Every stream
+  process now watches its parent and leaves through its normal SIGTERM path
+  within a second.
+* It gives up on a source's RTSP connection after 15 s without a packet and
+  launches the source again **without stopping the first launch**. A picture
+  stall with the sound still flowing therefore produced two camera clients. A
+  starting `tutk_client` (and audio pump) now stops its predecessor first and
+  waits until it is gone.
+
+The watchdog's "recovery in flight" hold-off is now once per outage: go2rtc
+relaunches a source that never publishes every `starttimeout` (set to 90 s), so a
+dead camera's process is always young and the ladder would otherwise never climb.
+
+**Sound never stops while the picture is live** (`audio_pump.py`). The audio
+source's ffmpeg used to read the FIFO directly and produced nothing whenever the
+camera's audio wasn't arriving. A recorder that connects to a stream which
+advertises an audio track but delivers none waits forever: Frigate saved nothing
+from the nursery camera for 26 minutes. The pump passes real frames through and
+writes a silent AAC frame every 128 ms into any gap, but only while video frames
+are flowing (a heartbeat file `tutk_client` touches), so a camera that is down
+never looks alive.
+
+**The resampler no longer chops late frames.** `aresample`'s hard correction
+fired at 0.1 s; frames are 128 ms, so one late frame meant a hole and then a
+trimmed frame. Measured on the live camera: 108 holes (9.8 s) in five minutes.
+Now `async=40:min_hard_comp=0.5`.
+
+**Health report.** `GET /api/health` (`?strict=1` answers 503 when not ok):
+per camera, is the picture flowing, is the camera's own sound arriving or being
+filled in and for how long, and how many readers the audio feed has (must be
+one). `python3 /app/health.py` prints the same.
+
+**Simulated camera + build-time smoke test.** With the file
+`/config/SIMULATE_CAMERA` present, `tutk_client.py` hands over to
+`sim_camera.py`: generated picture and tone through the very same plumbing, no
+P2P session. `smoke_test.py` runs during `docker build` and boots the whole
+bridge that way; the build fails unless a stream with picture and sound comes
+up, the sound keeps flowing with the camera silent, there is one audio reader,
+and `/api/health` says ok. The camera accepts one session, so this is also the
+only way to test a second copy of the bridge next to a live one.

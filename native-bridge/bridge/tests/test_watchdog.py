@@ -191,6 +191,29 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(len(h.producer_restarts), 1)
 
 
+    def test_a_camera_whose_process_is_always_young_still_climbs_the_ladder(self):
+        """go2rtc relaunches a source that never publishes every 90 s, so a dead
+        camera's process is ALWAYS young. Holding off every time meant no stage 1
+        and no container restart, ever (seen with the simulated camera,
+        2026-12-02). One hold-off per outage, then the ladder climbs."""
+        h = Harness()
+        h.alive_now = False
+        h.age = 30
+        t0 = h.clock.t
+        h.run(480)            # stage 1 at 210 s and 330 s, the container at 450 s
+        self.assertEqual(" ".join(h.logs).count("recovery in flight"), 1)
+        self.assertGreaterEqual(len(h.producer_restarts), 2)
+        self.assertEqual(h.producer_restarts[0][1] - t0, 210)     # 120 s stall + one 90 s hold-off
+        self.assertEqual(h.container_restarts, 1)
+        # after a recovery the next outage gets its hold-off again
+        h.alive_now = True
+        h.run(30)
+        h.alive_now = False
+        h.logs.clear()
+        h.run(150)
+        self.assertEqual(" ".join(h.logs).count("recovery in flight"), 1)
+
+
 class NamesTests(unittest.TestCase):
     def test_unconfigured_install_has_nothing_to_probe(self):
         # config_store.camera_names() would answer ["owlet"] here (placeholder
@@ -210,6 +233,27 @@ class NamesTests(unittest.TestCase):
 
 
 class SpareStreamTests(unittest.TestCase):
+    def setUp(self):
+        import config_store as _cs
+        self._spares = _cs.SPARE_STREAMS
+        _cs.SPARE_STREAMS = 8          # spares are opt-in; these tests cover them
+
+    def tearDown(self):
+        import config_store as _cs
+        _cs.SPARE_STREAMS = self._spares
+
+    def test_spares_are_off_by_default(self):
+        import config_store as cs
+        cs.SPARE_STREAMS = 0
+        cfg = cs.render_go2rtc([dict(cs.CAMERA_DEFAULTS, name="owlet")])
+        self.assertNotIn("_spare", cfg)
+        self.assertEqual(cfg.count(cs._exec_source("owlet")), 1)
+        self.assertEqual(cs.spare_names("owlet"), [])
+        said = []
+        # no spare -> None at once, without calling go2rtc; the caller restarts the process
+        self.assertIsNone(cs.go2rtc_swap_to_spare("owlet", log=said.append))
+        self.assertEqual(said, [])
+
     def test_pick_first_unused_spare(self):
         import config_store as cs
         streams = {"owlet": {"consumers": []}, "owlet_spare1": {"consumers": []},

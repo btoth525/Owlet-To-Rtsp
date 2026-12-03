@@ -916,6 +916,30 @@ def _talk_thread(av: CDLL, iotc: CDLL, session: int, av_idx: int,
             pass
 
 
+def _video_beat_path() -> str:
+    """The video heartbeat file, ${TMPDIR:-/tmp}/owlet-video-<camera> (same naming
+    as the FIFOs; config_store.video_beat_path is the reader's side)."""
+    name = _cam_name()
+    if not name:
+        return ""
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", "owlet-video-" + name)
+
+
+def _video_beat(path: str) -> None:
+    """Touch the heartbeat: "a video frame was forwarded just now". The audio pump
+    fills silence only while this is fresh, so a camera with no picture never
+    looks alive because of a sound track of pure silence. Must never raise."""
+    try:
+        os.utime(path)
+    except FileNotFoundError:
+        try:
+            open(path, "a").close()
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
 def _audio_probe(av: CDLL, av_idx: int, stop_evt: threading.Event) -> None:
     """Capture the audio channel and, if OWLET_AUDIO_FIFO is set, write its raw
     bytes to that FIFO so ffmpeg can mux the audio next to the video. Read-only
@@ -1381,6 +1405,8 @@ def stream_once(uid: str, sec_mode: int) -> int:
         last_log = time.time()
         last_data = time.time()
         vclock["video_at"] = last_data
+        beat_path = _video_beat_path()
+        last_beat = 0.0
         threading.Thread(target=_stall_supervisor, name="stall-supervisor",
                          args=(av, av_idx, vclock, loop_done), daemon=True).start()
         while True:
@@ -1395,6 +1421,9 @@ def stream_once(uid: str, sec_mode: int) -> int:
                 last_data = time.time()
                 vclock["video_at"] = last_data
                 vclock["frames"] = frames
+                if beat_path and last_data - last_beat >= 1.0:   # once a second
+                    last_beat = last_data
+                    _video_beat(beat_path)
                 # temp/noise/motion/sound ride in the extended frame-info struct
                 _parse_frame_sensors(finfo.raw, finfo_len.value)
                 if time.time() - last_log > 15:
@@ -1664,11 +1693,30 @@ def resolve_creds(refresh: bool = True) -> str:
 
 
 def main() -> None:
+    # Test double (smoke test / test container): with /config/SIMULATE_CAMERA
+    # present, play the camera's part with generated media and open no P2P
+    # session at all. Same process name and plumbing, so everything downstream
+    # runs as in production. A real install never has that file.
+    if os.path.exists("/config/SIMULATE_CAMERA"):
+        import sim_camera
+        sys.exit(sim_camera.main())
     # On SIGTERM (go2rtc stopping the source / container shutdown) raise SystemExit
     # so stream_once()'s finally releases the camera session cleanly — otherwise the
     # cam holds the single P2P slot and the next connect is refused.
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # If go2rtc kills our bash wrapper (source stopped, or its start timed out) we
+    # must not live on as an orphan holding the camera's only session: take the
+    # same clean SIGTERM path within a second (see procguard.py).
+    try:
+        import procguard
+        procguard.exit_when_orphaned(log)
+        # ...and if go2rtc relaunched this source while an earlier launch is still
+        # alive, that one must let go of the camera before we connect.
+        if _cam_name():
+            procguard.take_over("video", _cam_name(), "tutk_client.py", log)
+    except Exception as e:  # noqa: BLE001
+        log(f"process guards not started: {e}")
     uid = resolve_creds()                 # fresh key on first start
     last_kms = time.monotonic()
     # Security mode to try. If pinned via env, use only that; otherwise cycle

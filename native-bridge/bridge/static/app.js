@@ -628,6 +628,20 @@ loadSounds();
 loadVolume();
 loadVitals();
 loadMqtt();
+/* Health: is every camera's picture AND sound really flowing (/api/health)? Green
+   when ok; amber with the reasons (also in the tooltip) when not. */
+async function refreshHealth() {
+  let h; try { h = await (await fetch("/api/health")).json(); } catch(e){ return; }
+  const names = Object.keys(h.cameras || {});
+  const el = $("pill-health"), txt = $("pill-health-text");
+  if (!el || !txt) return;
+  if (!names.length) { el.className = "pill off"; txt.textContent = "Health"; el.title = "No camera is set up yet"; return; }
+  el.className = "pill " + (h.ok ? "on" : "warn");
+  txt.textContent = h.ok ? "Picture + sound OK" : (h.problems[0] || "Problem");
+  el.title = h.ok ? "Every camera's picture and sound are flowing" : h.problems.join("\n");
+}
+refreshHealth();
+setInterval(refreshHealth, 5000);
 setInterval(refreshStatus, 5000);
 setInterval(loadVitals, 2500);   // near-live: temp rides every video frame, rest polls ~2s
 setInterval(refreshCameras, 5000);

@@ -96,13 +96,22 @@ class AudioProducerTests(unittest.TestCase):
         self.assertNotIn("-c:a copy", audio)
         self.assertIn("-ar 48000", audio)   # Opus RTP clock rate is always 48k
 
-    def test_audio_producer_waits_without_shell_arithmetic(self):
+    def test_audio_producer_has_no_shell_arithmetic(self):
         """go2rtc expands ${...} when it loads the config but leaves bare $VAR
-        alone, so a $i counter would be substituted away and break the loop."""
+        alone, so a $i counter would be substituted away and break a loop."""
         audio = self._stream("owlet")[1]
         self.assertNotIn("$((", audio)
         self.assertNotIn("$i", audio)
-        self.assertIn("for _ in 1 2 3", audio)
+
+    def test_audio_producer_reads_the_pump_never_the_fifo(self):
+        """ffmpeg reading the FIFO directly produced nothing whenever the camera's
+        audio wasn't flowing, and an advertised-but-silent track stops Frigate's
+        recorder dead. The pump fills silence, so ffmpeg reads the pump."""
+        audio = self._stream("owlet")[1]
+        self.assertIn("python3 /app/audio_pump.py owlet | ffmpeg ", audio)
+        self.assertIn("-f aac -i - ", audio)
+        self.assertNotIn("owlet-audio-owlet", audio)   # only the pump opens the FIFO
+        self.assertNotIn("exit 1", audio)              # nothing to wait for or give up on
 
     def test_only_tmpdir_is_brace_expanded(self):
         import re
@@ -113,7 +122,12 @@ class AudioProducerTests(unittest.TestCase):
     def test_every_spare_carries_audio_too(self):
         """A self-heal alias swap points the camera name at a spare; a spare
         without the audio producer would silently drop sound."""
-        for i in range(1, cs.SPARE_STREAMS + 1):
+        saved, cs.SPARE_STREAMS = cs.SPARE_STREAMS, 8
+        try:
+            self.text = cs.render_go2rtc([{"name": "owlet"}])
+        finally:
+            cs.SPARE_STREAMS = saved
+        for i in range(1, 8 + 1):
             s = self._stream(f"owlet_spare{i}")
             self.assertEqual(len(s), 2, f"spare{i} is not a full replacement")
             self.assertIn("-f aac -i", s[1])
@@ -140,7 +154,16 @@ class AudioProducerTests(unittest.TestCase):
         base = os.path.basename(cs.audio_fifo_path("owlet"))
         self.assertEqual(base, "owlet-audio-owlet")
         self.assertIn(base, self._stream("owlet")[0])
-        self.assertIn(base, self._stream("owlet")[1])
+        # the reader side builds the same path itself (audio_pump.py)
+        import audio_pump
+        saved = os.environ.pop("OWLET_AUDIO_FIFO", None)
+        try:
+            self.assertEqual(os.path.basename(cs.audio_fifo_path("owlet")),
+                             "owlet-audio-" + "owlet")
+            self.assertTrue(hasattr(audio_pump, "main"))
+        finally:
+            if saved is not None:
+                os.environ["OWLET_AUDIO_FIFO"] = saved
 
 
 class AudioFilterTests(unittest.TestCase):
@@ -161,12 +184,12 @@ class AudioFilterTests(unittest.TestCase):
 
     def test_default_chain(self):
         f, src = self._with(None)
-        self.assertEqual(f, "-af aresample=async=1:first_pts=0,volume=10dB,alimiter=limit=0.95 ")
-        self.assertIn('-i "$A" ' + f + '-c:a libopus', src)
+        self.assertEqual(f, "-af aresample=async=40:min_hard_comp=0.5:first_pts=0,volume=10dB,alimiter=limit=0.95 ")
+        self.assertIn('-i - ' + f + '-c:a libopus', src)
 
     def test_resampler_always_present_even_with_gain_disabled(self):
         f, src = self._with("0")
-        self.assertEqual(f, "-af aresample=async=1:first_pts=0 ")
+        self.assertEqual(f, "-af aresample=async=40:min_hard_comp=0.5:first_pts=0 ")
         self.assertNotIn("volume=", src)
 
     def test_override_and_bad_value(self):
@@ -229,8 +252,11 @@ class OneAudioReaderTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self._old = os.environ.get("TMPDIR")
         os.environ["TMPDIR"] = self.tmp
+        self._spares = cs.SPARE_STREAMS
+        cs.SPARE_STREAMS = 8           # the gate only matters with spares (opt-in)
 
     def tearDown(self):
+        cs.SPARE_STREAMS = self._spares
         if self._old is None:
             os.environ.pop("TMPDIR", None)
         else:
@@ -245,7 +271,7 @@ class OneAudioReaderTests(unittest.TestCase):
         self.assertEqual(len({s for s in srcs}), len(srcs), "every object's audio source is distinct")
         for s in srcs:
             self.assertIn('M="$D/owlet-audiocur-owlet"', s)
-            self.assertLess(s.index('[ "$CUR" = "$S" ] && break'), s.index("exec ffmpeg"),
+            self.assertLess(s.index('[ "$CUR" = "$S" ] && break'), s.index("audio_pump.py"),
                             "the gate comes before the FIFO is opened")
 
     def test_gate_in_bash(self):
@@ -255,7 +281,7 @@ class OneAudioReaderTests(unittest.TestCase):
         def passes(stream, timeout=2):
             src = cs._audio_source("owlet", stream=stream)
             script = src[len("exec:bash -c '"):-1].replace("${TMPDIR:-/tmp}", self.tmp)
-            gate = script[:script.index("for _ in")] + "echo PASSED"
+            gate = script[:script.index("python3 /app/audio_pump.py")] + "echo PASSED"
             try:
                 out = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, timeout=timeout)
                 return "PASSED" in out.stdout
@@ -275,6 +301,30 @@ class OneAudioReaderTests(unittest.TestCase):
         cs.set_current_audio_stream("owlet", "owlet_spare2")
         with open(cs.audio_marker_path("owlet")) as f:
             self.assertEqual(f.read(), "owlet_spare2\n")
+
+
+class AudioReaderProcessTests(unittest.TestCase):
+    """Which processes count as readers of a camera's audio FIFO (the swap stops
+    them; the health report counts them)."""
+
+    def test_pump_of_this_camera(self):
+        self.assertTrue(cs._is_audio_reader([b"python3", b"/app/audio_pump.py", b"owlet"], "owlet"))
+        self.assertTrue(cs._is_audio_reader(
+            [b"/data/data/com.termux/files/usr/bin/python3.12", b"/app/audio_pump.py", b"owlet", b""], "owlet"))
+
+    def test_not_another_camera_or_another_script(self):
+        self.assertFalse(cs._is_audio_reader([b"python3", b"/app/audio_pump.py", b"owlet2"], "owlet"))
+        self.assertFalse(cs._is_audio_reader([b"python3", b"/app/tutk_client.py"], "owlet"))
+        self.assertFalse(cs._is_audio_reader([b"python3", b"/app/audio_pump.py"], "owlet"))
+        self.assertFalse(cs._is_audio_reader([b""], "owlet"))
+
+    def test_old_images_ffmpeg_reader_still_recognised(self):
+        self.assertTrue(cs._is_audio_reader(
+            [b"ffmpeg", b"-f", b"aac", b"-i", b"/tmp/owlet-audio-owlet", b"-f", b"rtsp"], "owlet"))
+        self.assertFalse(cs._is_audio_reader(
+            [b"ffmpeg", b"-f", b"aac", b"-i", b"/tmp/owlet-audio-owlet2"], "owlet"))
+        # the video ffmpeg and the pump's own encoder are not readers
+        self.assertFalse(cs._is_audio_reader([b"ffmpeg", b"-f", b"aac", b"-i", b"-"], "owlet"))
 
 
 if __name__ == "__main__":
