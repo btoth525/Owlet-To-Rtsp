@@ -58,6 +58,10 @@ if python3 /app/render_streams.py; then
 fi
 echo "[owlet-bridge/bionic] go2rtc config : $GO2RTC_CFG"
 
+# A fresh go2rtc serves every camera from its own stream object again: forget which
+# spare held the audio before this start (config_store._audio_source).
+python3 -c "import sys; sys.path.insert(0, '/app'); import config_store; config_store.reset_audio_markers()" 2>/dev/null || true
+
 # Generate a self-signed TLS cert so the control panel runs on HTTPS.
 # Browsers block microphone access on plain HTTP (non-localhost). Self-signed is
 # fine for LAN use — you'll see a one-time "not secure" warning, click proceed.

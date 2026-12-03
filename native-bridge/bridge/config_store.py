@@ -400,7 +400,7 @@ def audio_filter() -> str:
     return "-af " + ",".join(chain) + " "
 
 
-def _audio_source(name: str) -> str:
+def _audio_source(name: str, stream: str | None = None) -> str:
     """A SECOND go2rtc producer for the same stream, carrying ONLY the camera's
     audio. go2rtc merges the tracks of every source listed under a stream, so
     `owlet: [_exec_source, _audio_source]` serves one H.264 + one AAC track.
@@ -446,10 +446,26 @@ def _audio_source(name: str) -> str:
       * When the video exec is relaunched it rm's the FIFO, this ffmpeg sees
         EOF and exits, and go2rtc restarts it against the fresh pipe.
       * Wallclock timestamps, same as the video input, so the two producers
-        share one arrival-stamped clock and stay in sync."""
+        share one arrival-stamped clock and stay in sync.
+      * ONE reader, ever. Every stream object of a camera (the camera's own and
+        its 8 spares) carries this producer, and they all read the same FIFO. A
+        FIFO hands each chunk to whichever reader gets there first, so two
+        readers each get part of the sound. After a spare swap the abandoned
+        object keeps its producer alive (go2rtc relaunches it within seconds of a
+        kill), so every swap added a reader: measured 2026-12-02 with four of
+        them, the stream was 22 s of silence in every 30 s, in ~0.4 s holes.
+        `stream` is the object this producer belongs to; it reads only while
+        that is the camera's current object (the marker go2rtc_swap_to_spare
+        writes; no marker = the camera's own stream), and otherwise waits
+        without touching the FIFO."""
     name = slugify(name)   # defense in depth: never interpolate a raw name into bash
+    stream = slugify(stream) if stream else name
     cmd = (
         'D="${TMPDIR:-/tmp}"; A="$D/owlet-audio-%(n)s"; '
+        # Not the current object: wait here, re-checking, and never open the FIFO.
+        'M="$D/owlet-audiocur-%(n)s"; S="%(s)s"; '
+        'while true; do CUR="%(n)s"; [ -s "$M" ] && read -r CUR < "$M"; '
+        '[ "$CUR" = "$S" ] && break; sleep 15; done; '
         # Wait (up to ~10s) for the video exec's mkfifo. Deliberately no counter
         # variable and no arithmetic: go2rtc expands ${...} when it loads the
         # config (that is how D= resolves to the Termux tmpdir) while leaving bare
@@ -472,7 +488,7 @@ def _audio_source(name: str) -> str:
         # lowdelay + 48k mono: Opus' RTP clock rate is always 48 kHz.
         '-c:a libopus -b:a 24k -ar 48000 -ac 1 -application lowdelay '
         '-f rtsp -rtsp_transport tcp {output}'
-    ) % {"n": name}
+    ) % {"n": name, "s": stream}
     return "exec:bash -c '" + cmd + "'"
 
 
@@ -545,7 +561,7 @@ def render_go2rtc(cameras: list[dict], candidate: str | None = None) -> str:
         for sp in spare_names(nm):
             lines.append(f"  {sp}:")
             lines.append("    - " + _exec_source(nm))
-            lines.append("    - " + _audio_source(nm))
+            lines.append("    - " + _audio_source(nm, stream=sp))
         # Optional glass-HUD variant, on-demand (free unless viewed).
         lines.append(f"  {nm}_overlay:")
         lines.append("    - " + _overlay_source(nm))
@@ -616,15 +632,87 @@ def go2rtc_swap_to_spare(name: str, log=None) -> str | None:
         say(f"{name}: no unused spare go2rtc stream left ({SPARE_STREAMS} configured) — "
             "a container restart is the only reset now")
         return None
+    # The spare becomes the camera's one audio reader BEFORE consumers can land on
+    # it (its producer checks this marker as it starts); see _audio_source.
+    previous = current_audio_stream(name)
+    set_current_audio_stream(name, sp)
     try:
         req = urllib.request.Request(f"{api}?name={name}&src={sp}", method="PATCH")
         r = urllib.request.urlopen(req, timeout=5)
         say(f"{name}: go2rtc stream aliased to fresh spare '{sp}' (HTTP {r.status}); "
             "the wedged object is abandoned")
-        return sp
     except Exception as e:  # noqa: BLE001
+        set_current_audio_stream(name, previous)
         say(f"{name}: go2rtc alias swap to '{sp}' failed: {e}")
         return None
+    # The abandoned object's reader lets go of the FIFO: go2rtc relaunches it, and
+    # the relaunch waits at the marker instead of reading.
+    stopped = stop_audio_readers(name)
+    if stopped:
+        say(f"{name}: stopped {stopped} audio reader(s) of the abandoned object")
+    return sp
+
+
+def audio_marker_path(name: str) -> str:
+    """Names the go2rtc stream object whose audio producer may read the camera's
+    audio FIFO (${TMPDIR:-/tmp}/owlet-audiocur-<name>). Absent = the camera's own."""
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(tmp, f"owlet-audiocur-{slugify(name)}")
+
+
+def current_audio_stream(name: str) -> str:
+    try:
+        with open(audio_marker_path(name)) as f:
+            return f.read().strip() or slugify(name)
+    except OSError:
+        return slugify(name)
+
+
+def set_current_audio_stream(name: str, stream: str) -> None:
+    path = audio_marker_path(name)
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(slugify(stream) + "\n")
+        os.replace(tmp, path)       # never a half-written or empty marker
+    except OSError:
+        pass
+
+
+def reset_audio_markers() -> None:
+    """Container start: go2rtc is fresh, every camera's own stream is current."""
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    try:
+        for entry in os.listdir(tmp):
+            if entry.startswith("owlet-audiocur-"):
+                os.unlink(os.path.join(tmp, entry))
+    except OSError:
+        pass
+
+
+def stop_audio_readers(name: str) -> int:
+    """SIGTERM every ffmpeg reading this camera's audio FIFO. go2rtc relaunches
+    the producers; only the current object's gets past the marker."""
+    import signal
+    needle = f"owlet-audio-{slugify(name)}".encode()
+    count = 0
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return 0
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if argv and os.path.basename(argv[0]) == b"ffmpeg" and any(needle in a for a in argv):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+                count += 1
+            except OSError:
+                pass
+    return count
 
 
 def camera_names(cfg: dict | None = None) -> list[str]:

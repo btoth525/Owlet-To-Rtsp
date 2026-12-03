@@ -23,7 +23,14 @@ RUN /entrypoint.sh bash -c 'true'
 #    - paho-mqtt<2.0: 2.x changed Client() to require a CallbackAPIVersion; pin to
 #      the 1.x API the code targets (code is also version-aware as a backstop).
 USER 1000
-RUN bash -lc 'yes | pkg install -y python ffmpeg procps && pip install --no-cache-dir requests flask "paho-mqtt<2.0"'
+# `pkg` picks a mirror at random, and a stale community mirror breaks the build (2026-12-02:
+# termux.librehat.com answered 404 for the package index). Pin Termux's own mirror, with its
+# Cloudflare twin as the second try, and tell pkg not to choose another.
+ENV TERMUX_PKG_NO_MIRROR_SELECT=1
+RUN bash -lc 'ok=0; for m in https://packages.termux.dev/apt/termux-main https://packages-cf.termux.dev/apt/termux-main; do \
+      echo "deb $m stable main" > "$PREFIX/etc/apt/sources.list"; \
+      if yes | pkg install -y python ffmpeg procps; then ok=1; break; fi; \
+    done; [ "$ok" = 1 ] && pip install --no-cache-dir requests flask "paho-mqtt<2.0"'
 USER 0
 
 COPY --from=dl /go2rtc /usr/local/bin/go2rtc

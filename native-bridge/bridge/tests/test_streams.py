@@ -220,5 +220,62 @@ class KeepaliveArgvTests(unittest.TestCase):
 
 
 
+class OneAudioReaderTests(unittest.TestCase):
+    """Every stream object of a camera reads the same audio FIFO; only the current
+    one may (four readers left 22 s of silence in every 30 s, 2026-12-02)."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self._old = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = self.tmp
+
+    def tearDown(self):
+        if self._old is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = self._old
+
+    def test_each_object_knows_its_own_name(self):
+        text = cs.render_go2rtc([{"name": "owlet"}])
+        srcs = [s for s in sources(text) if "-f aac -i" in s]
+        self.assertEqual(len(srcs), 1 + cs.SPARE_STREAMS)
+        self.assertIn('S="owlet";', srcs[0])
+        self.assertIn('S="owlet_spare1";', srcs[1])
+        self.assertEqual(len({s for s in srcs}), len(srcs), "every object's audio source is distinct")
+        for s in srcs:
+            self.assertIn('M="$D/owlet-audiocur-owlet"', s)
+            self.assertLess(s.index('[ "$CUR" = "$S" ] && break'), s.index("exec ffmpeg"),
+                            "the gate comes before the FIFO is opened")
+
+    def test_gate_in_bash(self):
+        """Run the gate itself: no marker -> the camera's own object passes and a spare
+        waits; marker naming the spare -> the other way round."""
+        import subprocess
+        def passes(stream, timeout=2):
+            src = cs._audio_source("owlet", stream=stream)
+            script = src[len("exec:bash -c '"):-1].replace("${TMPDIR:-/tmp}", self.tmp)
+            gate = script[:script.index("for _ in")] + "echo PASSED"
+            try:
+                out = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, timeout=timeout)
+                return "PASSED" in out.stdout
+            except subprocess.TimeoutExpired:
+                return False
+        self.assertTrue(passes("owlet"))
+        self.assertFalse(passes("owlet_spare1"))
+        cs.set_current_audio_stream("owlet", "owlet_spare1")
+        self.assertEqual(cs.current_audio_stream("owlet"), "owlet_spare1")
+        self.assertTrue(passes("owlet_spare1"))
+        self.assertFalse(passes("owlet"))
+        cs.reset_audio_markers()
+        self.assertEqual(cs.current_audio_stream("owlet"), "owlet")
+        self.assertTrue(passes("owlet"))
+
+    def test_marker_is_never_empty(self):
+        cs.set_current_audio_stream("owlet", "owlet_spare2")
+        with open(cs.audio_marker_path("owlet")) as f:
+            self.assertEqual(f.read(), "owlet_spare2\n")
+
+
 if __name__ == "__main__":
     unittest.main()
