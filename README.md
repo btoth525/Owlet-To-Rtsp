@@ -173,7 +173,8 @@ flowing). Three layers put it back without you touching anything: the stream
 process notices its own frame clock stopping (~30 s) and reconnects; the
 container watchdog restarts just that camera's stream process if it doesn't
 (2 min); and only as a last, rate‑limited resort restarts the container. Live
-counters are in `/api/status` → `watchdog`. Details, timings and the field data
+counters are in `/api/status` → `watchdog`. `GET /api/health` answers in one line
+whether every camera's picture **and sound** are really flowing (`?strict=1` → 503 when not). Details, timings and the field data
 behind them: [docs/self-heal.md](native-bridge/docs/self-heal.md).
 
 ### Two‑way audio (talk‑back)
@@ -289,6 +290,7 @@ Everything's set in the web UI; these env vars override or tune it:
 | `OWLET_KEEPALIVE` | `1` | keep one camera session warm 24/7 (auto‑reconnect). **Leave on.** |
 | `OWLET_SESSION_CHECK` | `0` | experimental: log the TUTK session mode (P2P/relay) after each connect — crashed the stream process on the reference camera's lib build, keep off unless debugging |
 | `OWLET_STALL_TIMEOUT` | `30` | seconds without a video frame before the stream process unblocks/relaunches itself (see [Self‑healing](native-bridge/docs/self-heal.md)) |
+| `OWLET_SPARE_STREAMS` | `0` | spare go2rtc streams per camera for the old alias-swap recovery; off since go2rtc 1.9.15 fixed the wedge they worked around ([details](native-bridge/docs/self-heal.md)) |
 | `OWLET_WATCHDOG` | `1` | container watchdog: restart a dead camera's stream process, then (rate‑limited) the container |
 | `OWLET_WATCHDOG_STALL` / `_PRODUCER_RESTARTS` / `_COOLDOWN` | `120` / `2` / `300` | seconds between watchdog actions · stream restarts before a container restart · minimum seconds between container restarts (doubles each time, resets after 15 min healthy) |
 | `OWLET_AV_SECURITY_MODE` | *(auto)* | pin `0` Simple / `1` Dtls / `2` Auto |
