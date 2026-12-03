@@ -395,11 +395,14 @@ def audio_filter() -> str:
          samples away, and by default it fires when a frame's stamp is only
          0.1 s off. Frames are 128 ms long, so ONE frame arriving a little late
          (a Wi-Fi hiccup, then the backlog at once) already tripped it: a hole
-         for the late frame, then the next frame trimmed as "early". Measured on
-         the live nursery camera 2026-12-02: 108 holes (9.8 s of silence) in five
-         minutes, in clusters -- the "choppy" sound that survived the one-reader
-         fix. With 0.5 s the same arrival patterns give no holes; real gaps are
-         still filled, because the audio pump writes silent frames into them.
+         for the late frame, then the next frame trimmed as "early". Measured
+         with the simulated camera 2026-12-02: a link that stalls 150-320 ms and
+         then delivers the backlog gave 13 holes (2.9 s) in 38 s, frames arriving
+         in pairs gave 141; with 0.5 s both give none. Real gaps are still filled,
+         because the audio pump writes silent frames into them.
+         (Do NOT count holes on the live camera with silencedetect at night: a
+         quiet nursery decodes to levels from -50 down to exact zero by itself.
+         Use a tone from the simulated camera, or the pump's frame counters.)
        * `async=40`. Up to 0.5 % of gentle stretch/squeeze, so the slow drift
          between the camera's sample clock and ours is absorbed continuously
          instead of building up to a jump. (`async=1`, the old value, means
