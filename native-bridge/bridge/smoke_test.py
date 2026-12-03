@@ -96,11 +96,17 @@ def kill_everything_else() -> None:
 
 def record(seconds: int, path: str) -> dict:
     """What a recorder does: copy the picture, transcode the sound to AAC."""
-    subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-         "-rtsp_transport", "tcp", "-timeout", "15000000", "-i", RTSP,
-         "-t", str(seconds), "-c:v", "copy", "-c:a", "aac", path],
-        timeout=seconds + 40, check=False)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-rtsp_transport", "tcp", "-timeout", "15000000", "-i", RTSP,
+             "-t", str(seconds), "-c:v", "copy", "-c:a", "aac", path],
+            timeout=seconds + 40, check=False)
+    except subprocess.TimeoutExpired:
+        # exactly the failure this test exists for: the recorder sat waiting for
+        # a sound track that never delivered a packet
+        say("the recorder never finished (it was still waiting for a track)")
+        return {}
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,nb_frames,duration",
          "-of", "json", path], capture_output=True, text=True, timeout=20)
